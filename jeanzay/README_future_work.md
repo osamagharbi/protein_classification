@@ -326,3 +326,13 @@ QOS=qos_gpu-t3 TIME=01:00:00 SEEDS="1 2 3 4" STUDY=tosca_std ./jeanzay/submit_fw
 python jeanzay/fw_grid.py --mode agg --study shrec11_std --seeds 1 2 3
 python jeanzay/fw_grid.py --mode agg --study tosca_std --seeds 1 2 3 4
 ```
+
+**Standard-protocol results (Jean-Zay, accuracy, mean ± std; untrained baseline 0.996 / 1.000).**
+
+| Arm | SHREC2011 (3 draws) | TOSCA (4 folds) | Rotated SHREC2011 / TOSCA | Validated protocol, for comparison |
+| --- | --- | --- | --- | --- |
+| `inv_hks_flat5_std` | **0.997 ± 0.003** | **0.988 ± 0.021** | identical | 0.988 / 0.897 |
+| `inv_hks_std` | 0.993 ± 0.005 | 0.975 ± 0.043 | identical | 0.987 / 0.913 |
+| `hks_xyz_std` | 0.994 ± 0.003 | 0.889 ± 0.061 | 0.993 / 0.796 | 0.986 / 0.758 |
+
+Training on all 10 meshes per class with a fixed budget closes the gap to the untrained baseline: SHREC2011 0.993 to 0.997 (1 to 2 errors in 300 test meshes), in line with the published split10 results. On TOSCA, the validated protocol lost 6 to 9 points to its 9-mesh validation set. Patches give no gain on these benchmarks (the flat model is 0.3 and 1.3 points higher, within noise): both are close to solved by surface HKS alone, so they cannot separate architectures.
