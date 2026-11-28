@@ -13,6 +13,7 @@
 #   STUDY=tosca_surf    ./jeanzay/submit_fw.sh    # same, surface build, 4 arms, SEEDS="1 2 3 4"
 #   STUDY=shrec11_std   ./jeanzay/submit_fw.sh    # standard split10 protocol (10 train/class, no val, fixed 300 ep), 3 arms
 #   STUDY=tosca_std     ./jeanzay/submit_fw.sh    # same on TOSCA, 3 arms, SEEDS="1 2 3 4"
+#   STUDY=modelnet40    ./jeanzay/submit_fw.sh    # ModelNet40 (sbatch jeanzay/build_modelnet40.slurm), 4 arms, SEEDS="1 2 3"
 #
 # Options (env): SMOKE=1 (1 epoch, seed 1, dev QoS: check everything runs first)
 #                DRY_RUN=1  SEEDS="1 2 3"  ARMS="s25final_inv s25final_base"

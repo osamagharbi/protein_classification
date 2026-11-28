@@ -64,9 +64,18 @@ OFF = {
     # (pose-invariant; the kNN HKS correlates only 0.73-0.91 between two poses of TOSCA michael)
     "shrec11_surf": dict(graphs="offmesh_shrec11_surf", split="shrec11/split10_seed{seed}"),
     "tosca_surf":   dict(graphs="offmesh_tosca_surf",   split="tosca/cv4_fold{seed}"),
+    # ModelNet40 (jeanzay/build_modelnet40.slurm): 12,311 CAD meshes, 40 classes, official 9,843 / 2,468
+    # split, no validation file (train on all of it, fixed epochs: --no-val). Point-cloud recipe:
+    # 10,000 uniform surface samples with normals -> FPS 1,024, kNN-16, exact kNN-graph HKS.
+    "modelnet40":   dict(graphs="offmesh_modelnet40", split="modelnet40/official", val=False,
+                         build="sbatch jeanzay/build_modelnet40.slurm"),
 }
 BIDIR = ["--use-bidirectional-edges"]
 OFF_RECIPE = ["--epochs", "300", "--patience", "60", "--batch-size", "32"]   # 49-240 training meshes
+# ModelNet40: the FIXED recipe (150 epochs, cosine), final model tested, every seed on the same split.
+# Shapes are upright-aligned, so the standard protocol trains without rotations: scale +-10 % and
+# jitter only. The rotation test (ROT) shows what each model gives on arbitrarily rotated shapes.
+MN = BIDIR + ROT + ["--augment", "--aug-rotation", "none", "--no-val"]
 
 ARMS = {
     # ---------------- point 3: rotation invariance ----------------
@@ -143,6 +152,14 @@ ARMS = {
        for name, fm, fl in (("hks_xyz", "coords_hks", []),
                             ("inv_hks", "coords_normals_hks", ["--invariant"]),
                             ("inv_hks_flat5", "coords_normals_hks", ["--invariant", "--flat", "--node-layers", "5"]))},
+    # ---------------- ModelNet40 (rigid CAD shapes, 40 classes) ----------------
+    # xyz + normals = the usual input of point-cloud classifiers (aligned protocol); inv_hks = the
+    # rotation-invariant model (same result for any rotation of train or test shapes); flat5 = no patches
+    **{f"mn_{name}": dict(ds="modelnet40", fm=fm, k=64, flags=MN + fl)
+       for name, fm, fl in (("xyz", "coords_normals", []),
+                            ("xyz_flat5", "coords_normals", ["--flat", "--node-layers", "5"]),
+                            ("inv_hks", "coords_normals_hks", ["--invariant"]),
+                            ("inv_hks_flat5", "coords_normals_hks", ["--invariant", "--flat", "--node-layers", "5"]))},
 }
 STUDIES = {
     "rotation": ["s19p_inv", "s19s_inv", "s25_inv", "s25final_base", "s25final_so3", "s25final_inv"],
@@ -160,6 +177,7 @@ STUDIES = {
     "tosca_surf":   ["toss_xyz", "toss_hks_xyz", "toss_inv_hks", "toss_inv_hks_flat5"],   # seeds 1-4
     "shrec11_std": ["s11s_hks_xyz_std", "s11s_inv_hks_std", "s11s_inv_hks_flat5_std"],   # seeds 1-3
     "tosca_std":   ["toss_hks_xyz_std", "toss_inv_hks_std", "toss_inv_hks_flat5_std"],   # seeds 1-4
+    "modelnet40":  ["mn_xyz", "mn_xyz_flat5", "mn_inv_hks", "mn_inv_hks_flat5"],   # seeds 1-3
 }
 
 
@@ -186,8 +204,10 @@ def command(arm, seed, args):
         graph_dir = str(Path(args.data_root) / o["graphs"])
         assign_dir = str(Path(args.data_root) / f"{o['graphs']}_patchassign_k{k0}")
         tr, va, te = (str(LABELS / o["split"].format(seed=seed) / f) for f in ("train.csv", "val.csv", "test.csv"))
+        if not o.get("val", True):
+            va = None
         return _finish(arm, seed, args, c, graph_dir, assign_dir, None, tr, va, te, c["fm"],
-                       f"\n     OFF meshes: sbatch jeanzay/build_offmesh.slurm")
+                       f"\n     OFF meshes: {o.get('build', 'sbatch jeanzay/build_offmesh.slurm')}")
     graph_dir, assign_dir, tr, te, fmode = resolve_paths(args.data_root, c["ds"], c["fg"], k0)
     va = None
     assign_tmpl = DATASETS[c["ds"]]["assign_tmpl"]

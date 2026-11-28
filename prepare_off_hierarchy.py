@@ -16,6 +16,10 @@ This mirrors the SHREC19 representation used by the classifier:
   of the geodesic Voronoi cells of the 1,024 samples on the full mesh (``edge_index_mesh``, which
   the patch builder uses) and its 2-ring for message passing (``edge_index``, ~18 neighbours,
   close to kNN-16). Pose changes that keep the surface's distances leave all of it unchanged.
+* ``--dataset modelnet40`` (input: the official ModelNet40.zip, read without extraction): CAD meshes
+  are not manifold or watertight, so the graph is built from 10,000 uniform surface samples with face
+  normals, FPS to 1,024, a kNN-16 graph and the HKS of that graph by an exact dense eigensolver
+  (graph_for_pointcloud); split files in ``data_labels/modelnet40/official``.
 
 All graphs go to ``<output>/all/``; ``train_set`` and ``test_set`` are symlinks to it, so any
 split (the committed files in ``data_labels/shrec11`` and ``data_labels/tosca``, written by
@@ -158,29 +162,37 @@ def save_torch_dict(path: Path, obj: dict):
 # OFF, sampling, graph and patch preparation
 # ---------------------------------------------------------------------------
 
+def parse_off(text: str, name: str = "<off>"):
+    """Vertices (float32 [V,3]) and fan-triangulated faces (int64 [F,3]) of an OFF file's text.
+
+    Accepts the ModelNet40 quirk where the counts follow ``OFF`` on the same line (``OFF490 518 0``).
+    Vertex and face blocks are parsed with numpy (the largest ModelNet40 mesh is 173 MB)."""
+    lines = [l for l in (s.strip() for s in text.splitlines()) if l and not l.startswith("#")]
+    if not lines or not lines[0].startswith("OFF"):
+        raise ValueError(f"{name} is not an OFF file")
+    rest = lines[0][3:].split()
+    counts, body = (rest, lines[1:]) if rest else (lines[1].split(), lines[2:])
+    nverts, nfaces = int(counts[0]), int(counts[1])
+    vflat = np.fromstring(" ".join(body[:nverts]), sep=" ", dtype=np.float64)
+    if vflat.size == 3 * nverts:
+        verts = vflat.reshape(nverts, 3).astype(np.float32)
+    else:   # extra per-vertex columns (colours): keep the first three
+        verts = np.asarray([[float(t) for t in l.split()[:3]] for l in body[:nverts]], dtype=np.float32)
+    flines = body[nverts:nverts + nfaces]
+    fflat = np.fromstring(" ".join(flines), sep=" ", dtype=np.float64)
+    if fflat.size == 4 * nfaces and nfaces and np.all(fflat[0::4] == 3):
+        faces = fflat.reshape(nfaces, 4)[:, 1:].astype(np.int64)
+    else:   # polygons (or per-face colours): fan triangulation
+        tri = []
+        for l in flines:
+            t = l.split(); n = int(t[0]); ids = [int(x) for x in t[1:1 + n]]
+            tri += [(ids[0], ids[j], ids[j + 1]) for j in range(1, n - 1)]
+        faces = np.asarray(tri, dtype=np.int64).reshape(-1, 3)
+    return verts, faces
+
+
 def read_off(path: Path):
-    tokens = []
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            tokens.extend(line.split())
-    if not tokens or tokens[0] != "OFF":
-        raise ValueError(f"{path} is not an OFF file")
-    nverts, nfaces = int(tokens[1]), int(tokens[2])
-    p = 4  # OFF, vertex count, face count, edge count
-    verts = np.asarray([[float(tokens[p + 3*i + j]) for j in range(3)]
-                        for i in range(nverts)], dtype=np.float32)
-    p += 3 * nverts
-    faces = []
-    for _ in range(nfaces):
-        n = int(tokens[p]); p += 1
-        ids = [int(x) for x in tokens[p:p+n]]; p += n
-        if n >= 3:
-            for j in range(1, n - 1):
-                faces.append((ids[0], ids[j], ids[j+1]))
-    return verts, np.asarray(faces, dtype=np.int64)
+    return parse_off(path.read_text(encoding="utf-8", errors="replace"), str(path))
 
 
 def fps(points: np.ndarray, n: int, seed: int) -> np.ndarray:
@@ -381,6 +393,162 @@ def surface_graph(verts: np.ndarray, faces: np.ndarray, samples: np.ndarray):
     keep = A2.row != A2.col
     edge_index = np.stack([A2.row[keep], A2.col[keep]]).astype(np.int64)
     return pairs.T.astype(np.int64).copy(), edge_index, float(reached.mean())
+
+
+# --- point-cloud topology (ModelNet40): uniform surface samples, kNN graph, exact HKS ---------------
+
+SURFACE_SAMPLES = 10_000   # as in PointNet++'s modelnet40_normal_resampled; FPS then keeps 1,024
+
+
+def sample_surface(verts: np.ndarray, faces: np.ndarray, n: int, rng):
+    """n points uniformly distributed over the mesh area, each with the unit normal of its face."""
+    v = verts.astype(np.float64)
+    tri = v[faces]
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    dbl = np.linalg.norm(cross, axis=1)
+    ok = np.flatnonzero(dbl > 1e-12 * max(float(dbl.max()), 1e-30))
+    if len(ok) == 0:
+        raise ValueError("mesh has no face with positive area")
+    f = ok[rng.choice(len(ok), size=n, p=dbl[ok] / dbl[ok].sum())]
+    r1, r2 = rng.random(n), rng.random(n)
+    s = np.sqrt(r1)
+    pts = ((1 - s)[:, None] * tri[f, 0] + (s * (1 - r2))[:, None] * tri[f, 1] + (s * r2)[:, None] * tri[f, 2])
+    return pts.astype(np.float32), (cross[f] / dbl[f, None]).astype(np.float32)
+
+
+def knn_hks_exact(pos: np.ndarray, edge_mesh: np.ndarray, n_times: int = 16):
+    """Same HKS as graph_hks() (Gaussian-weighted kNN Laplacian, the 16 lowest non-zero modes, times
+    from 4 ln10 / lambda, per-mesh z-score), but with a dense LAPACK eigensolver instead of ARPACK at
+    tol 1e-3, so the result is exact and machine-independent, and with every zero mode dropped (one
+    per connected component; graph_hks drops only the first, which is basis-dependent when the kNN
+    graph falls apart). Returns (hks [N, n_times], number of connected components)."""
+    from scipy.linalg import eigh
+    from scipy.sparse.csgraph import connected_components
+    n = len(pos)
+    rows, cols = edge_mesh
+    lengths = np.linalg.norm(pos[rows] - pos[cols], axis=1).astype(np.float64)
+    scale = max(float(np.median(lengths)), 1e-8)
+    weights = np.exp(-((lengths / scale) ** 2))
+    a = coo_matrix((weights, (rows, cols)), shape=(n, n))
+    a = (a + a.T).tocsr()
+    ncomp = int(connected_components(a, directed=False)[0])
+    m = min(n_times, n - ncomp)
+    lap = (diags(np.asarray(a.sum(axis=1)).ravel()) - a).toarray()
+    evals, evecs = eigh(lap, subset_by_index=[0, ncomp + m - 1], driver="evr")
+    lam, phi = np.maximum(evals[ncomp:], 1e-8), evecs[:, ncomp:]
+    times = np.exp(np.linspace(np.log(4.0 * math.log(10.0) / lam[-1]),
+                               np.log(4.0 * math.log(10.0) / lam[0]), n_times))
+    hks = (phi ** 2) @ np.exp(-lam[:, None] * times[None, :])
+    hks = (hks - hks.mean(axis=0, keepdims=True)) / (hks.std(axis=0, keepdims=True) + 1e-8)
+    return hks.astype(np.float32), ncomp
+
+
+def graph_for_pointcloud(verts: np.ndarray, faces: np.ndarray, source: str, sample_seed: int):
+    """ModelNet40 recipe: 10,000 uniform surface samples with face normals, FPS to 1,024, unit ball,
+    kNN-16 graph (edge_index_mesh unique pairs, edge_index both directions), exact kNN-graph HKS.
+    CAD meshes are not manifold or watertight, so nothing is computed on the mesh itself."""
+    rng = np.random.default_rng(sample_seed)
+    pts, nrm = sample_surface(verts, faces, SURFACE_SAMPLES, rng)
+    idx = fps(pts, 1024, seed=sample_seed)
+    raw, normals = pts[idx].copy(), nrm[idx].copy()
+    pos, center, scale = normalize(raw)
+    edge_mesh, edge_index = knn_edges(pos, 16)
+    hks, ncomp = knn_hks_exact(pos, edge_mesh, 16)
+    meta = {
+        "source_file": source,
+        "feature_order_x": ["x_ssl", "y_ssl", "z_ssl"],
+        "feature_order_normals": ["nx", "ny", "nz"],
+        "num_nodes": int(len(pos)),
+        "num_mesh_edges_undirected": int(edge_mesh.shape[1]),
+        "num_edges_bidir": int(edge_index.shape[1]),
+        "topology": "pointcloud_knn",
+        "knn_k": 16,
+        "sampling": f"{SURFACE_SAMPLES} uniform surface samples (face normals), FPS 1024",
+        "hks": "kNN-graph Laplacian, 16 lowest non-zero modes, dense eigh (exact), per-mesh z-score",
+        "knn_components": ncomp,
+        "mesh_vertices": int(len(verts)), "mesh_faces": int(len(faces)),
+        "xyz_ssl_norm": {"type": "centered_unit_sphere", "center": [float(x) for x in center],
+                         "scale": float(scale)},
+    }
+    return {"x": pos, "edge_index": edge_index, "edge_index_mesh": edge_mesh, "pos": pos.copy(),
+            "normals": normals, "hks": hks, "xyz_raw": raw, "meta": meta}
+
+
+MODELNET40_MEMBER = r"^ModelNet40/([a-z_]+)/(train|test)/(([a-z_]+)_(\d{4}))\.off$"
+_ZIPS = {}
+
+
+def modelnet40_members(names):
+    """{stem: (class_name, split, member)} for the meshes of the official ModelNet40.zip."""
+    import re
+    pat, out = re.compile(MODELNET40_MEMBER), {}
+    for n in names:
+        m = pat.match(n)
+        if m:
+            if m.group(4) != m.group(1) or m.group(3) in out:
+                raise ValueError(f"unexpected ModelNet40 member {n}")
+            out[m.group(3)] = (m.group(1), m.group(2), n)
+    return out
+
+
+def _process_zip_member(task):
+    """Worker: one ModelNet40 mesh read straight from the archive (no 9.8 GB extraction)."""
+    zip_path, member, out_dir, gid, sample_seed = task
+    out = Path(out_dir) / f"{gid}.pt"
+    if out.exists():
+        return gid
+    if zip_path not in _ZIPS:
+        _ZIPS[zip_path] = zipfile.ZipFile(zip_path)
+    text = _ZIPS[zip_path].read(member).decode("utf-8", errors="replace")
+    verts, faces = parse_off(text, member)
+    graph = graph_for_pointcloud(verts, faces, f"{Path(zip_path).name}:{member}", sample_seed)
+    tmp = out.with_suffix(".part")
+    save_torch_dict(tmp, graph)
+    tmp.rename(out)
+    return gid
+
+
+def prepare_modelnet40(zip_path: Path, output_dir: Path, seed=42, workers=1):
+    with zipfile.ZipFile(zip_path) as zf:
+        members = modelnet40_members(zf.namelist())
+    classes = sorted({c for c, _, _ in members.values()})
+    class_of = {g: classes.index(c) for g, (c, _, _) in members.items()}
+    all_dir = output_dir / "all"
+    all_dir.mkdir(parents=True, exist_ok=True)
+    for split in ("train_set", "test_set"):
+        link = output_dir / split
+        if not link.exists():
+            link.symlink_to("all", target_is_directory=True)
+    stems = sorted(members)
+    tasks = [(str(zip_path), members[g][2], str(all_dir), g, seed + i) for i, g in enumerate(stems)]
+    print(f"Processing {len(tasks)} ModelNet40 meshes ({len(classes)} classes) with {workers} worker(s)...",
+          flush=True)
+    errors = []
+    with ProcessPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        futures = {pool.submit(_process_zip_member, t): t[3] for t in tasks}
+        for i, future in enumerate(as_completed(futures), 1):
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 - report every broken mesh, then fail
+                errors.append(f"{futures[future]}: {exc}")
+            if i % 500 == 0 or i == len(tasks):
+                print(f"  {i}/{len(tasks)}", flush=True)
+    if errors:
+        raise SystemExit(f"{len(errors)} meshes failed, e.g.\n  " + "\n  ".join(errors[:10]))
+    write_labels(output_dir / "all_labels.csv", stems, class_of, dict(enumerate(classes)))
+    summary = {
+        "dataset": "modelnet40", "source": zip_path.name, "num_files": len(stems),
+        "num_classes": len(classes), "nodes": 1024, "topology": "pointcloud",
+        "sampling": f"{SURFACE_SAMPLES} uniform area-weighted surface samples with face normals "
+                    "(rng(seed + index in sorted id list)), then FPS to 1,024",
+        "edges": "kNN-16 in 3D (edge_index_mesh unique pairs, edge_index both directions)",
+        "normalization": "centered and scaled to unit sphere",
+        "features": ["xyz", "face_normals", "hks_16"],
+        "hks": "kNN-graph Laplacian, 16 lowest non-zero modes, dense eigh (exact), per-mesh z-score",
+        "layout": "all/ with train_set and test_set symlinks; official split in data_labels/modelnet40",
+    }
+    (output_dir / "prepare_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2), flush=True)
 
 
 def graph_for_off(path: Path, sample_seed: int, patch_seed: int, topology: str = "knn"):
@@ -593,8 +761,9 @@ def shrec11_class(path, category_map):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", choices=["tosca", "shrec11"], required=True)
-    ap.add_argument("--input", type=Path, required=True)
+    ap.add_argument("--dataset", choices=["tosca", "shrec11", "modelnet40"], required=True)
+    ap.add_argument("--input", type=Path, required=True,
+                    help="folder of *.off (tosca, shrec11) or the official ModelNet40.zip (modelnet40)")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workers", type=int, default=1)
@@ -609,6 +778,9 @@ def main():
                     help="knn: 3D kNN-16 graph and its HKS (first runs); surface: HKS and edges from "
                          "the original mesh surface (pose-invariant)")
     args = ap.parse_args()
+    if args.dataset == "modelnet40":   # always the point-cloud recipe (graph_for_pointcloud)
+        prepare_modelnet40(args.input, args.output, args.seed, args.workers)
+        return
     if args.dataset == "tosca":
         parser = tosca_class
     else:

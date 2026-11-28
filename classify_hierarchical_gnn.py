@@ -332,14 +332,16 @@ _FEATURE_MODE_AUG_INDICES = {
 
 
 def augment_graph(g, scale_std=0.1, jitter_std=0.005,
-                  coord_sl=slice(0, 3), normal_sl=None):
-    """Apply SO(3) rotation + random scale + jitter to node features (CPU, in-place)."""
+                  coord_sl=slice(0, 3), normal_sl=None, rotation="so3"):
+    """Apply SO(3) rotation (rotation="so3"; "none" skips it) + random scale + jitter to node
+    features (CPU, in-place)."""
     attr = g.ndata["attr"].clone()
 
-    R = _random_so3()
-    attr[:, coord_sl] = attr[:, coord_sl] @ R.T
-    if normal_sl is not None:
-        attr[:, normal_sl] = attr[:, normal_sl] @ R.T
+    if rotation == "so3":
+        R = _random_so3()
+        attr[:, coord_sl] = attr[:, coord_sl] @ R.T
+        if normal_sl is not None:
+            attr[:, normal_sl] = attr[:, normal_sl] @ R.T
 
     s = 1.0 + torch.empty(1).uniform_(-scale_std, scale_std).item()
     attr[:, coord_sl] = attr[:, coord_sl] * s
@@ -350,13 +352,13 @@ def augment_graph(g, scale_std=0.1, jitter_std=0.005,
     return g
 
 
-def collate_aug(scale_std=0.1, jitter_std=0.005, feature_mode="coords_potential"):
+def collate_aug(scale_std=0.1, jitter_std=0.005, feature_mode="coords_potential", rotation="so3"):
     """Return a collate function that applies augmentation to node graphs."""
     coord_sl, normal_sl = _FEATURE_MODE_AUG_INDICES.get(feature_mode, (slice(0, 3), None))
 
     def _collate(batch):
         gnodes, gpatches, labels = zip(*batch)
-        gnodes = [augment_graph(g, scale_std, jitter_std, coord_sl, normal_sl)
+        gnodes = [augment_graph(g, scale_std, jitter_std, coord_sl, normal_sl, rotation)
                   for g in gnodes]
 
         patch_counts = [gp.num_nodes() for gp in gpatches]
@@ -1459,6 +1461,9 @@ def main():
                     choices=["none", "inverse", "inverse_sqrt", "effective_samples"])
     ap.add_argument("--augment", action="store_true",
                     help="Apply SO(3) rotation + random scale + jitter during training")
+    ap.add_argument("--aug-rotation", choices=["so3", "none"], default="so3",
+                    help="rotation part of --augment: so3 (default) or none (aligned data such as "
+                         "ModelNet40: scale + jitter only)")
     ap.add_argument("--aug-scale-std", type=float, default=0.1,
                     help="Std of uniform scale perturbation (±aug_scale_std)")
     ap.add_argument("--aug-jitter-std", type=float, default=0.005,
@@ -1605,13 +1610,15 @@ def main():
         sampler = WeightedRandomSampler(torch.as_tensor(sw, dtype=torch.double),
                                         num_samples=len(sw), replacement=True)
         print(f"  WeightedRandomSampler: power={args.sampler_power}")
-        train_collate = (collate_aug(args.aug_scale_std, args.aug_jitter_std, args.feature_mode)
+        train_collate = (collate_aug(args.aug_scale_std, args.aug_jitter_std, args.feature_mode,
+                                     args.aug_rotation)
                          if args.augment and not three_level else _col)
         train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler,
                                   num_workers=args.num_workers, collate_fn=train_collate,
                                   **_loader_extra)
     else:
-        train_collate = (collate_aug(args.aug_scale_std, args.aug_jitter_std, args.feature_mode)
+        train_collate = (collate_aug(args.aug_scale_std, args.aug_jitter_std, args.feature_mode,
+                                     args.aug_rotation)
                          if args.augment and not three_level else _col)
         train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
                                   num_workers=args.num_workers, collate_fn=train_collate,

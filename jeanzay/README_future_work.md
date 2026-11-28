@@ -336,3 +336,33 @@ python jeanzay/fw_grid.py --mode agg --study tosca_std --seeds 1 2 3 4
 | `hks_xyz_std` | 0.994 ± 0.003 | 0.889 ± 0.061 | 0.993 / 0.796 | 0.986 / 0.758 |
 
 Training on all 10 meshes per class with a fixed budget closes the gap to the untrained baseline: SHREC2011 0.993 to 0.997 (1 to 2 errors in 300 test meshes), in line with the published split10 results. On TOSCA, the validated protocol lost 6 to 9 points to its 9-mesh validation set. Patches give no gain on these benchmarks (the flat model is 0.3 and 1.3 points higher, within noise): both are close to solved by surface HKS alone, so they cannot separate architectures.
+
+## 7. ModelNet40: rigid CAD shapes, 40 classes
+
+SHREC2011 and TOSCA are saturated (section 6), so they cannot separate architectures. ModelNet40 is the standard point-cloud benchmark: 12,311 CAD meshes, 40 classes, official split 9,843 train / 2,468 test, a 10-to-1 class imbalance, and published results for most point-cloud models.
+
+**Data.** `jeanzay/build_modelnet40.slurm` (prepost, about 15 min plus the download) fetches the official archive (`https://modelnet.cs.princeton.edu/ModelNet40.zip`, 2,039,180,837 bytes), checks every member's CRC, regenerates the split and stops unless it equals the committed `data_labels/modelnet40/official` (written by `tools/offmesh/modelnet40_split.py`; identical to PointNet++'s `modelnet40_train.txt` / `modelnet40_test.txt`, same alphabetical class ids). Graphs are built straight from the archive (`prepare_off_hierarchy.py --dataset modelnet40`), then the k = 64 patches:
+
+* 10,000 points sampled uniformly over the mesh area, each with its face normal (the recipe of PointNet++'s `modelnet40_normal_resampled`), then FPS to 1,024 points, unit ball;
+* kNN-16 graph in 3D. CAD meshes are not manifold or watertight and many have a few dozen vertices, so nothing is computed on the mesh surface itself;
+* 16-channel HKS of the kNN graph, the same definition as the first SHREC2011/TOSCA build but with a dense LAPACK eigensolver (exact and machine-independent; ARPACK at tol 1e-3 was not, section 6b) and every zero mode dropped when the kNN graph falls into pieces.
+
+Fixes in the shared code: the OFF reader accepts the ModelNet40 header quirk (`OFF1484 1116 0` on one line; 2 of 13 sampled meshes have it) and parses with numpy (largest mesh 173 MB); it gives identical meshes on SHREC2011 and TOSCA. Built locally on 13 real ModelNet40 meshes (0.3 s each, kNN graph connected for all).
+
+**Protocol.** Shapes are upright-aligned, so the standard protocol trains without rotations: `--augment --aug-rotation none` (scale ±10 % and jitter only; `--aug-rotation` is new, default `so3` keeps the old behaviour). There is no validation file: `--no-val`, the FIXED recipe (150 epochs, cosine), final model tested, as most papers train on the full training set. Bidirectional edges. Every run is also tested under 5 random rotations. Metrics: overall accuracy (`acc`) and mean class accuracy (`bal. acc (present)` in the agg table, the papers' mAcc).
+
+| Arm | Features | Model | Compare with |
+| --- | --- | --- | --- |
+| `mn_xyz` | xyz + normals | plain | point-cloud models, aligned protocol |
+| `mn_xyz_flat5` | xyz + normals | no patch stage, 5 node layers | `mn_xyz`: do patches help? |
+| `mn_inv_hks` | HKS + normals, invariant | exactly rotation-invariant | rotation-invariant models (any train/test rotation) |
+| `mn_inv_hks_flat5` | same | invariant, no patch stage | `mn_inv_hks` |
+
+```bash
+mkdir -p logs/fw && sbatch jeanzay/build_modelnet40.slurm
+SMOKE=1 SEEDS="1" STUDY=modelnet40 ./jeanzay/submit_fw.sh
+QOS=qos_gpu-t3 TIME=04:00:00 SEEDS="1 2 3" STUDY=modelnet40 ./jeanzay/submit_fw.sh
+python jeanzay/fw_grid.py --mode agg --study modelnet40 --seeds 1 2 3
+```
+
+12 runs; at the SHREC2025 speed (same 1,024-point graphs, similar training-set size) about 45 min each. Tested locally: the builder on a fake archive with the real layout and on 13 real meshes, the patch builder, and 1-epoch runs of `mn_xyz` and `mn_inv_hks_flat5` (no validation file, no rotation in augmentation, the invariant arm identical under rotation).
