@@ -11,6 +11,8 @@
 #   STUDY=tosca         ./jeanzay/submit_fw.sh    # TOSCA, 5 arms, SEEDS="1 2 3 4" (= CV folds)
 #   STUDY=shrec11_surf  ./jeanzay/submit_fw.sh    # same, surface build (TOPOLOGY=surface build_offmesh.slurm), 4 arms
 #   STUDY=tosca_surf    ./jeanzay/submit_fw.sh    # same, surface build, 4 arms, SEEDS="1 2 3 4"
+#   STUDY=shrec11_std   ./jeanzay/submit_fw.sh    # standard split10 protocol (10 train/class, no val, fixed 300 ep), 3 arms
+#   STUDY=tosca_std     ./jeanzay/submit_fw.sh    # same on TOSCA, 3 arms, SEEDS="1 2 3 4"
 #
 # Options (env): SMOKE=1 (1 epoch, seed 1, dev QoS: check everything runs first)
 #                DRY_RUN=1  SEEDS="1 2 3"  ARMS="s25final_inv s25final_base"

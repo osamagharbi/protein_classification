@@ -316,3 +316,13 @@ Studies `shrec11_surf` / `tosca_surf`: arms `xyz`, `hks_xyz`, `inv_hks`, `inv_hk
 | `xyz` | 0.397 ± 0.265 | 0.358 ± 0.110 | 0.441 / 0.491 | 0.101 / 0.181 |
 
 Surface features lift `inv_hks` from 0.839 to 0.987 (SHREC2011) and from 0.559 to 0.913 (TOSCA). The network stays below the untrained baseline, which also trains on 10 meshes per class instead of 8 (+ 2 for validation). Patches tie on accuracy and give a higher mAP on both datasets.
+
+**Standard protocol** (studies `shrec11_std`, `tosca_std`; arms `*_hks_xyz_std`, `*_inv_hks_std`, `*_inv_hks_flat5_std`). The published split10 numbers train on all 10 meshes per class with no validation set. `--no-val` merges the val CSV into training, trains a fixed 300 epochs with the cosine schedule and tests the final model (no model selection, no early stopping). Same draws and folds as above, so each run pairs with its validated counterpart. Tested locally: `toss_inv_hks_std`, fold 1, 300 epochs (4.4 min), accuracy 0.955, identical under rotation.
+
+```bash
+SMOKE=1 STUDY=tosca_std ./jeanzay/submit_fw.sh
+QOS=qos_gpu-t3 TIME=01:00:00 SEEDS="1 2 3" STUDY=shrec11_std ./jeanzay/submit_fw.sh
+QOS=qos_gpu-t3 TIME=01:00:00 SEEDS="1 2 3 4" STUDY=tosca_std ./jeanzay/submit_fw.sh
+python jeanzay/fw_grid.py --mode agg --study shrec11_std --seeds 1 2 3
+python jeanzay/fw_grid.py --mode agg --study tosca_std --seeds 1 2 3 4
+```

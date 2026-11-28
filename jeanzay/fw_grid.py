@@ -136,6 +136,13 @@ ARMS = {
                             ("hks_xyz", "coords_hks", []),
                             ("inv_hks", "coords_normals_hks", ["--invariant"]),
                             ("inv_hks_flat5", "coords_normals_hks", ["--invariant", "--flat", "--node-layers", "5"]))},
+    # standard split10 protocol on the surface build: all 10 training meshes per class (val merged in,
+    # --no-val), fixed 300 epochs with the cosine schedule, final model tested (no model selection)
+    **{f"{p}_{name}_std": dict(ds=ds, fm=fm, k=64, flags=fl + BIDIR + ROT + OFF_RECIPE + ["--no-val"])
+       for p, ds in (("s11s", "shrec11_surf"), ("toss", "tosca_surf"))
+       for name, fm, fl in (("hks_xyz", "coords_hks", []),
+                            ("inv_hks", "coords_normals_hks", ["--invariant"]),
+                            ("inv_hks_flat5", "coords_normals_hks", ["--invariant", "--flat", "--node-layers", "5"]))},
 }
 STUDIES = {
     "rotation": ["s19p_inv", "s19s_inv", "s25_inv", "s25final_base", "s25final_so3", "s25final_inv"],
@@ -151,6 +158,8 @@ STUDIES = {
     # xyz arms change too, because edges and patches now follow the surface
     "shrec11_surf": ["s11s_xyz", "s11s_hks_xyz", "s11s_inv_hks", "s11s_inv_hks_flat5"],   # seeds 1-3
     "tosca_surf":   ["toss_xyz", "toss_hks_xyz", "toss_inv_hks", "toss_inv_hks_flat5"],   # seeds 1-4
+    "shrec11_std": ["s11s_hks_xyz_std", "s11s_inv_hks_std", "s11s_inv_hks_flat5_std"],   # seeds 1-3
+    "tosca_std":   ["toss_hks_xyz_std", "toss_inv_hks_std", "toss_inv_hks_flat5_std"],   # seeds 1-4
 }
 
 

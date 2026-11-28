@@ -1385,6 +1385,9 @@ def main():
     ap.add_argument("--val-labels-csv", default=None,
                     help="default: <graph-dir>/val_split.csv if present")
     ap.add_argument("--test-labels-csv", default=None)
+    ap.add_argument("--no-val", action="store_true",
+                    help="standard fixed-budget protocol: merge --val-labels-csv into the training set, "
+                         "no model selection or early stopping; train --epochs and test the final model")
     ap.add_argument("--hidden-dim", type=int, default=512)
     ap.add_argument("--node-layers", type=int, default=6)
     ap.add_argument("--patch-layers", type=int, default=2)
@@ -1550,10 +1553,20 @@ def main():
         def make_ds(split, labels):
             return HierPatchDataset(args.graph_dir, args.assign_dir, split, labels, **_ds_kw)
 
+    if args.no_val and args.val_labels_csv:
+        val_labels, _ = load_labels(args.graph_dir, "train", args.val_labels_csv)
+        clash = [g for g in val_labels if g in train_labels and train_labels[g] != val_labels[g]]
+        if clash:
+            raise SystemExit(f"--no-val: {len(clash)} ids have different labels in train and val, e.g. {clash[0]}")
+        train_labels = {**train_labels, **val_labels}
+        num_classes = len(set(train_labels.values()))
+        print(f"  --no-val: {len(val_labels)} validation graphs merged into training ({len(train_labels)} total)")
     full_train = make_ds("train", train_labels)
     test_ds = make_ds("test", test_labels)
 
-    if args.val_labels_csv:
+    if args.no_val:
+        train_ds, val_ds = full_train, None
+    elif args.val_labels_csv:
         val_labels, _ = load_labels(args.graph_dir, "train", args.val_labels_csv)
         train_ds = full_train
         val_ds = make_ds("train", val_labels)
@@ -1563,7 +1576,7 @@ def main():
                                                        val_split=args.val_split, seed=args.seed)
         train_ds, val_ds = Subset(full_train, tr_idx), Subset(full_train, va_idx)
 
-    print(f"train={len(train_ds)} val={len(val_ds)} test={len(test_ds)} classes={num_classes}")
+    print(f"train={len(train_ds)} val={len(val_ds) if val_ds is not None else 0} test={len(test_ds)} classes={num_classes}")
 
     # record the exact split ids so paired runs (e.g. hier vs --flat) can be
     # checked to have trained, early-stopped and been tested on identical data
@@ -1572,7 +1585,7 @@ def main():
         idx = ds.indices if isinstance(ds, Subset) else range(len(ds))
         return [str(base.items[i][0]) for i in idx]
     with open(run_dir / "split_ids.json", "w") as f:
-        json.dump({"train": _split_ids(train_ds), "val": _split_ids(val_ds),
+        json.dump({"train": _split_ids(train_ds), "val": _split_ids(val_ds) if val_ds is not None else [],
                    "test": _split_ids(test_ds)}, f)
 
     # DataLoader overhead-only tuning (numerically neutral — identical batches/order):
@@ -1603,8 +1616,9 @@ def main():
         train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
                                   num_workers=args.num_workers, collate_fn=train_collate,
                                   **_loader_extra)
-    val_loader  = DataLoader(val_ds,  batch_size=args.batch_size, shuffle=False,
-                             num_workers=args.num_workers, collate_fn=_col, **_loader_extra)
+    val_loader  = (DataLoader(val_ds,  batch_size=args.batch_size, shuffle=False,
+                              num_workers=args.num_workers, collate_fn=_col, **_loader_extra)
+                   if val_ds is not None else None)
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.num_workers, collate_fn=_col, **_loader_extra)
 
@@ -1678,15 +1692,19 @@ def main():
                       supcon_weight=args.supcon_weight, supcon_temp=args.supcon_temp)
         # SupCon is a training-time representation regulariser only; val/test stay
         # pure-CE so metrics remain directly comparable across SupCon and non-SupCon runs.
-        va = run_epoch(model, val_loader, criterion, device, None, num_classes, f"ep{ep} val")
+        va = (run_epoch(model, val_loader, criterion, device, None, num_classes, f"ep{ep} val")
+              if val_loader is not None else None)
         history.append({"epoch": ep, "train": tr, "val": va})
 
         cur_lr = optimizer.param_groups[0]["lr"]
         print(f"Epoch {ep}/{args.epochs}  lr={cur_lr:.2e}  "
-              f"Train loss {tr['loss']:.3f} acc {tr['accuracy']:.3f} f1 {tr['f1_macro']:.3f} | "
-              f"Val loss {va['loss']:.3f} acc {va['accuracy']:.3f} f1 {va['f1_macro']:.3f} balacc {va['balanced_accuracy']:.3f}")
+              f"Train loss {tr['loss']:.3f} acc {tr['accuracy']:.3f} f1 {tr['f1_macro']:.3f}" +
+              (f" | Val loss {va['loss']:.3f} acc {va['accuracy']:.3f} f1 {va['f1_macro']:.3f} "
+               f"balacc {va['balanced_accuracy']:.3f}" if va is not None else ""))
 
-        if va["f1_macro"] > best_val_f1:
+        if va is None:                       # --no-val: fixed budget, no selection
+            pass
+        elif va["f1_macro"] > best_val_f1:
             best_val_f1 = va["f1_macro"]
             best_epoch = ep
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1704,6 +1722,10 @@ def main():
 
     train_time_sec = time.perf_counter() - train_t0
     epochs_run = len(history)
+    if val_loader is None:                   # --no-val: test the final model
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        torch.save(best_state, run_dir / "best_model.pt")
+        best_epoch, best_val_f1 = epochs_run, None
 
     if best_state:
         model.load_state_dict(best_state)
