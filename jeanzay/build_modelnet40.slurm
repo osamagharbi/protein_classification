@@ -3,9 +3,9 @@
 #SBATCH --account=acu@v100
 #SBATCH --partition=prepost
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=32
+#SBATCH --cpus-per-task=8
 #SBATCH --hint=nomultithread
-#SBATCH --time=04:00:00
+#SBATCH --time=01:30:00
 #SBATCH --output=logs/fw/%x_%j.out
 #SBATCH --error=logs/fw/%x_%j.err
 #
@@ -19,7 +19,10 @@
 # CAD meshes are not manifold or watertight, so nothing is computed on the mesh surface itself.
 #
 #   mkdir -p logs/fw && sbatch jeanzay/build_modelnet40.slurm
-# CPU job on prepost (internet access). Re-running is safe: finished graphs are skipped.
+# CPU job on prepost (internet access). Re-running is safe: finished graphs are skipped. A small request
+# (8 cores, 1 h 30) starts much sooner on the shared prepost nodes than 32 cores; the build takes about
+# 20 min with 8 workers. If prepost is busy, download the archive on a login node first (same wget
+# command, into $SRC): the job then skips the download.
 set -euo pipefail
 
 module purge
@@ -29,7 +32,7 @@ source "$WORK/myvenv/bin/activate"
 PROJECT="${PROJECT:-$WORK/protein_classification}"
 DATA_ROOT="${DATA_ROOT:-$SCRATCH/fw_data}"
 SRC="${SRC:-$SCRATCH/offmesh_src}"
-NW="${SLURM_CPUS_PER_TASK:-32}"
+NW="${SLURM_CPUS_PER_TASK:-8}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1   # one thread per worker process
 cd "$PROJECT"
 mkdir -p "$DATA_ROOT" "$SRC"
