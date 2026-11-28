@@ -288,12 +288,12 @@ python jeanzay/fw_grid.py --mode agg --study tosca --seeds 1 2 3 4
 
 | Dataset | Build | 1-NN, L1 | Logistic regression |
 | --- | --- | --- | --- |
-| SHREC2011 | kNN | 0.793 ± 0.018 | 0.787 ± 0.017 |
+| SHREC2011 | kNN (Jean-Zay / local) | 0.741 ± 0.005 / 0.793 ± 0.018 | 0.708 ± 0.021 / 0.787 ± 0.017 |
 | SHREC2011 | surface | **0.996 ± 0.005** | 0.993 ± 0.006 |
-| TOSCA | kNN | 0.605 ± 0.096 | 0.664 ± 0.045 |
+| TOSCA | kNN (Jean-Zay / local) | 0.415 ± 0.050 / 0.605 ± 0.096 | 0.470 ± 0.117 / 0.664 ± 0.045 |
 | TOSCA | surface | **1.000 ± 0** | **1.000 ± 0** |
 
-(Local run of the build job; Jean-Zay should give the same numbers.) The kNN baseline is about as good as the trained network on the kNN build, so the input features, not the model, were the limit. With surface HKS both benchmarks are nearly solved by the features alone. A trained model must therefore at least match the baseline to be worth reporting.
+The surface numbers are identical on Jean-Zay (job 937161) and locally. The kNN numbers are not: the kNN HKS asks ARPACK for the smallest eigenvalues directly (`which="SM"`, tol 1e-3), which converges loosely and depends on the BLAS and the random start vector, so the old features were also machine-dependent noise (the surface HKS uses shift-invert, tol 1e-8). The kNN baseline is close to the trained network on the kNN build (Jean-Zay 0.741 vs 0.839 on SHREC2011), so the input features, not the model, were the limit. With surface HKS both benchmarks are nearly solved by the features alone. A trained model must therefore at least match the baseline to be worth reporting.
 
 ```bash
 TOPOLOGY=surface sbatch jeanzay/build_offmesh.slurm      # about 10 min on prepost; prints the baseline table
