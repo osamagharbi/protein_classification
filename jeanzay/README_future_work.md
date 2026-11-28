@@ -360,6 +360,9 @@ Fixes in the shared code: the OFF reader accepts the ModelNet40 header quirk (`O
 
 ```bash
 mkdir -p logs/fw && sbatch jeanzay/build_modelnet40.slurm
+# if prepost is congested instead: 1-core download job on prepost, then the build on a GPU dev node
+# FID=$(sbatch --parsable --cpus-per-task=1 --time=01:00:00 --export=ALL,ONLY_FETCH=1 jeanzay/build_modelnet40.slurm)
+# sbatch --dependency=afterok:$FID jeanzay/build_modelnet40_gpu.slurm
 SMOKE=1 SEEDS="1" STUDY=modelnet40 ./jeanzay/submit_fw.sh
 QOS=qos_gpu-t3 TIME=04:00:00 SEEDS="1 2 3" STUDY=modelnet40 ./jeanzay/submit_fw.sh
 python jeanzay/fw_grid.py --mode agg --study modelnet40 --seeds 1 2 3

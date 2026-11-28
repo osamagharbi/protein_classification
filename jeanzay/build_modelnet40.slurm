@@ -21,8 +21,10 @@
 #   mkdir -p logs/fw && sbatch jeanzay/build_modelnet40.slurm
 # CPU job on prepost (internet access). Re-running is safe: finished graphs are skipped. A small request
 # (8 cores, 1 h 30) starts much sooner on the shared prepost nodes than 32 cores; the build takes about
-# 20 min with 8 workers. If prepost is busy, download the archive on a login node first (same wget
-# command, into $SRC): the job then skips the download.
+# 20 min with 8 workers. Login nodes cannot download it (the IDRIS proxy refuses the site). If prepost
+# is congested, split the job: a 1-core download job here, then the build on a GPU dev node:
+#   FID=$(sbatch --parsable --cpus-per-task=1 --time=01:00:00 --export=ALL,ONLY_FETCH=1 jeanzay/build_modelnet40.slurm)
+#   sbatch --dependency=afterok:$FID jeanzay/build_modelnet40_gpu.slurm
 set -euo pipefail
 
 module purge
@@ -53,6 +55,7 @@ import sys, zipfile
 bad = zipfile.ZipFile(sys.argv[1]).testzip()   # CRC of every member
 sys.exit(f"!! corrupt member {bad}") if bad else print("  ok: every member passes its CRC check")
 PY
+if [ "${ONLY_FETCH:-0}" = "1" ]; then echo "ONLY_FETCH=1: archive ready in $ZIP"; exit 0; fi
 
 echo "== 2/4 split: regenerate from the archive, must equal the committed one"
 python -u tools/offmesh/modelnet40_split.py --zip "$ZIP"
