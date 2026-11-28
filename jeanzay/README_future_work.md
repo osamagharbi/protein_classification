@@ -275,3 +275,33 @@ python jeanzay/fw_grid.py --mode agg --study tosca --seeds 1 2 3 4
 ```
 
 **Tested locally:** the build job end to end (600 + 80 meshes, all checks pass, 78 s on 8 cores); 1-epoch runs of three arms; one full TOSCA run (`tos_inv_hks`, fold 1): accuracy 0.545, identical under rotation, 1.6 min. Earlier local single runs with a GIN encoder scored 0.74 (SHREC2011, HKS) and 0.25 to 0.50 (TOSCA).
+
+**First results (Jean-Zay, accuracy, mean ± std).** SHREC2011 (3 draws): `inv_hks` 0.839 ± 0.018 > `inv_hks_flat5` 0.801 > `hks_xyz` 0.768 > `xyz` 0.418 ± 0.259 > `xyz_so3` 0.038 (chance). TOSCA (4 folds): `inv_hks` 0.559 ± 0.092 > `inv_hks_flat5` 0.425 > `hks_xyz` 0.416 > `xyz` 0.366 > `xyz_so3` 0.263 (= always predicting the largest class). The ranking matches SHREC2025, but published SHREC2011 split10 results are near 99 %.
+
+### 6b. Surface build: HKS and edges from the mesh, not from the 3D kNN graph
+
+**Why.** The first build computes the HKS and the patches on the kNN-16 graph of the 1,024 sampled points. When limbs touch, 3D neighbours jump across the gap, so the features change with the pose. Measured on the same 1,024 vertices in two poses of TOSCA michael: the kNN HKS correlates only 0.73 to 0.91 and 23 % of the edges change; the surface HKS correlates 0.99 to 1.00.
+
+**What `--topology surface` does** (`prepare_off_hierarchy.py`): HKS from the cotangent Laplace-Beltrami operator of the full mesh (scaled to unit area, 128 eigenpairs, 16 fixed times, divided by the heat trace, log; no per-mesh standardisation), read at the sampled vertices; `edge_index_mesh` = adjacency of the samples' geodesic Voronoi cells on the full mesh (about 6 neighbours, used by the patch builder); `edge_index` = its 2-ring (about 19 neighbours, used for message passing with `--use-bidirectional-edges`). Sampling, xyz and normals are unchanged.
+
+**Untrained HKS baseline** (`tools/offmesh/hks_baseline.py`; per-channel 16-bin histogram + mean + std of the stored HKS, trained on train + val = the standard 10 per class; runs at the end of the build job):
+
+| Dataset | Build | 1-NN, L1 | Logistic regression |
+| --- | --- | --- | --- |
+| SHREC2011 | kNN | 0.793 ± 0.018 | 0.787 ± 0.017 |
+| SHREC2011 | surface | **0.996 ± 0.005** | 0.993 ± 0.006 |
+| TOSCA | kNN | 0.605 ± 0.096 | 0.664 ± 0.045 |
+| TOSCA | surface | **1.000 ± 0** | **1.000 ± 0** |
+
+(Local run of the build job; Jean-Zay should give the same numbers.) The kNN baseline is about as good as the trained network on the kNN build, so the input features, not the model, were the limit. With surface HKS both benchmarks are nearly solved by the features alone. A trained model must therefore at least match the baseline to be worth reporting.
+
+```bash
+TOPOLOGY=surface sbatch jeanzay/build_offmesh.slurm      # about 10 min on prepost; prints the baseline table
+SMOKE=1 STUDY=tosca_surf ./jeanzay/submit_fw.sh
+QOS=qos_gpu-t3 TIME=01:00:00 SEEDS="1 2 3" STUDY=shrec11_surf ./jeanzay/submit_fw.sh
+QOS=qos_gpu-t3 TIME=01:00:00 SEEDS="1 2 3 4" STUDY=tosca_surf ./jeanzay/submit_fw.sh
+python jeanzay/fw_grid.py --mode agg --study shrec11_surf --seeds 1 2 3
+python jeanzay/fw_grid.py --mode agg --study tosca_surf --seeds 1 2 3 4
+```
+
+Studies `shrec11_surf` / `tosca_surf`: arms `xyz`, `hks_xyz`, `inv_hks`, `inv_hks_flat5` on the surface build (`xyz_so3` dropped: chance on both datasets). Tested locally: the build job end to end with `TOPOLOGY=surface` (all checks pass), and a 1-epoch `toss_inv_hks` run.

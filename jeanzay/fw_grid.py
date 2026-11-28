@@ -60,6 +60,10 @@ SO3_AUG = ["--augment", "--aug-scale-std", "0", "--aug-jitter-std", "0"]
 OFF = {
     "shrec11": dict(graphs="offmesh_shrec11", split="shrec11/split10_seed{seed}"),
     "tosca":   dict(graphs="offmesh_tosca",   split="tosca/cv4_fold{seed}"),
+    # --topology surface: HKS and edges from the mesh surface instead of the 3D kNN graph
+    # (pose-invariant; the kNN HKS correlates only 0.73-0.91 between two poses of TOSCA michael)
+    "shrec11_surf": dict(graphs="offmesh_shrec11_surf", split="shrec11/split10_seed{seed}"),
+    "tosca_surf":   dict(graphs="offmesh_tosca_surf",   split="tosca/cv4_fold{seed}"),
 }
 BIDIR = ["--use-bidirectional-edges"]
 OFF_RECIPE = ["--epochs", "300", "--patience", "60", "--batch-size", "32"]   # 49-240 training meshes
@@ -126,7 +130,7 @@ ARMS = {
     # ---------------- non-protein meshes: SHREC2011 non-rigid (30 classes), TOSCA (9 classes) ----------------
     # xyz alone (as on SHREC2019) vs xyz + augmentation vs HKS: which survives pose changes?
     **{f"{p}_{name}": dict(ds=ds, fm=fm, k=64, flags=fl + BIDIR + ROT + OFF_RECIPE)
-       for p, ds in (("s11", "shrec11"), ("tos", "tosca"))
+       for p, ds in (("s11", "shrec11"), ("tos", "tosca"), ("s11s", "shrec11_surf"), ("toss", "tosca_surf"))
        for name, fm, fl in (("xyz", "coords", []),
                             ("xyz_so3", "coords", SO3_AUG),
                             ("hks_xyz", "coords_hks", []),
@@ -143,6 +147,10 @@ STUDIES = {
     "rot25fusion": ["r25_ms_concat_inv_bidir", "r25_ms_mean_inv_bidir"],
     "shrec11": ["s11_xyz", "s11_xyz_so3", "s11_hks_xyz", "s11_inv_hks", "s11_inv_hks_flat5"],   # seeds 1-3
     "tosca":   ["tos_xyz", "tos_xyz_so3", "tos_hks_xyz", "tos_inv_hks", "tos_inv_hks_flat5"],   # seeds 1-4 = folds
+    # same arms on the surface build (sbatch jeanzay/build_offmesh.slurm with TOPOLOGY=surface); the
+    # xyz arms change too, because edges and patches now follow the surface
+    "shrec11_surf": ["s11s_xyz", "s11s_hks_xyz", "s11s_inv_hks", "s11s_inv_hks_flat5"],   # seeds 1-3
+    "tosca_surf":   ["toss_xyz", "toss_hks_xyz", "toss_inv_hks", "toss_inv_hks_flat5"],   # seeds 1-4
 }
 
 

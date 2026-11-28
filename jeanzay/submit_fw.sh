@@ -9,6 +9,8 @@
 #   STUDY=rot25fusion   ./jeanzay/submit_fw.sh    # multi-scale concat / mean fusion + inv + bidir (2 arms)
 #   STUDY=shrec11       ./jeanzay/submit_fw.sh    # SHREC2011 non-rigid, 5 arms, SEEDS="1 2 3" (= split draws)
 #   STUDY=tosca         ./jeanzay/submit_fw.sh    # TOSCA, 5 arms, SEEDS="1 2 3 4" (= CV folds)
+#   STUDY=shrec11_surf  ./jeanzay/submit_fw.sh    # same, surface build (TOPOLOGY=surface build_offmesh.slurm), 4 arms
+#   STUDY=tosca_surf    ./jeanzay/submit_fw.sh    # same, surface build, 4 arms, SEEDS="1 2 3 4"
 #
 # Options (env): SMOKE=1 (1 epoch, seed 1, dev QoS: check everything runs first)
 #                DRY_RUN=1  SEEDS="1 2 3"  ARMS="s25final_inv s25final_base"

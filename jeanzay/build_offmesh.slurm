@@ -19,6 +19,10 @@
 # them from the downloaded class file and stops if they differ.
 #
 #   mkdir -p logs/fw && sbatch jeanzay/build_offmesh.slurm
+#   TOPOLOGY=surface sbatch jeanzay/build_offmesh.slurm    -> offmesh_<ds>_surf (+ _patchassign_k64)
+# TOPOLOGY=knn (default) is the first build (HKS and edges of the 3D kNN graph); surface computes HKS
+# and edges on the mesh surface (pose-invariant, about 4 min of the job). The job ends with the
+# untrained HKS baseline (tools/offmesh/hks_baseline.py) on every build present.
 # CPU job on prepost (internet access). Re-running is safe: finished graphs are skipped.
 set -euo pipefail
 
@@ -30,6 +34,9 @@ PROJECT="${PROJECT:-$WORK/protein_classification}"
 DATA_ROOT="${DATA_ROOT:-$SCRATCH/fw_data}"
 SRC="${SRC:-$SCRATCH/offmesh_src}"
 NW="${SLURM_CPUS_PER_TASK:-16}"
+TOPOLOGY="${TOPOLOGY:-knn}"
+case "$TOPOLOGY" in knn) SUF="" ;; surface) SUF="_surf" ;; *) echo "!! TOPOLOGY must be knn or surface"; exit 1 ;; esac
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1   # one thread per worker process
 cd "$PROJECT"
 mkdir -p "$DATA_ROOT" "$SRC"
 
@@ -82,25 +89,28 @@ git diff --quiet -- data_labels/shrec11 data_labels/tosca \
   && echo "  VERIFIED: split files identical to the committed ones" \
   || { echo "!! split files differ from the committed ones (git diff data_labels/)"; exit 1; }
 
-echo "== 4/4 graphs and k=64 patches"
-python -u prepare_off_hierarchy.py --dataset shrec11 --input "$S11_MESH" --output "$DATA_ROOT/offmesh_shrec11" \
-    --categories "$S11_CLA" --workers "$NW"
-python -u prepare_off_hierarchy.py --dataset tosca --input "$TOS_MESH" --output "$DATA_ROOT/offmesh_tosca" --workers "$NW"
+echo "== 4/4 graphs and k=64 patches (topology $TOPOLOGY -> offmesh_<ds>$SUF)"
+python -u prepare_off_hierarchy.py --dataset shrec11 --input "$S11_MESH" --output "$DATA_ROOT/offmesh_shrec11$SUF" \
+    --categories "$S11_CLA" --workers "$NW" --topology "$TOPOLOGY"
+python -u prepare_off_hierarchy.py --dataset tosca --input "$TOS_MESH" --output "$DATA_ROOT/offmesh_tosca$SUF" \
+    --workers "$NW" --topology "$TOPOLOGY"
 for ds in shrec11 tosca; do
-  python -u tools/build_patchassign.py --input "$DATA_ROOT/offmesh_$ds" --out "$DATA_ROOT/offmesh_${ds}_patchassign_k64" \
+  python -u tools/build_patchassign.py --input "$DATA_ROOT/offmesh_$ds$SUF" --out "$DATA_ROOT/offmesh_${ds}${SUF}_patchassign_k64" \
       --num-patches 64 --workers "$NW"
 done
-python - "$DATA_ROOT" <<'PY'
+python - "$DATA_ROOT" "$SUF" <<'PY'
 import csv, sys
 from pathlib import Path
-root = Path(sys.argv[1]); bad = 0
+root, suf = Path(sys.argv[1]), sys.argv[2]; bad = 0
 for ds, n in (("shrec11", 600), ("tosca", 80)):
-    g = {p.stem for p in (root / f"offmesh_{ds}" / "all").glob("*.pt")}
-    a = {p.stem for p in (root / f"offmesh_{ds}_patchassign_k64" / "train_set").glob("*.pt")}
+    g = {p.stem for p in (root / f"offmesh_{ds}{suf}" / "all").glob("*.pt")}
+    a = {p.stem for p in (root / f"offmesh_{ds}{suf}_patchassign_k64" / "train_set").glob("*.pt")}
     ids = {r["protein_id"] for f in Path("data_labels", ds).glob("*/*.csv") for r in csv.DictReader(open(f))}
     miss = ids - (g & a)
     print(f"  {ds}: {len(g)} graphs, {len(a)} patch files (expect {n}); split ids without both files: {len(miss)}")
     bad += len(g) != n or len(a) != n or bool(miss)
 sys.exit(bad)
 PY
-echo "OFF meshes ready in $DATA_ROOT"
+echo "OFF meshes ready in $DATA_ROOT (topology $TOPOLOGY)"
+echo "== untrained HKS baseline (train + val -> test; kNN build vs surface build)"
+python -u tools/offmesh/hks_baseline.py --data-root "$DATA_ROOT" --out runs/offmesh_hks_baseline/baseline.json

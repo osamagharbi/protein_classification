@@ -5,11 +5,17 @@ This mirrors the SHREC19 representation used by the classifier:
 
 * vertices are FPS-sampled to 1024 points;
 * points are centered and scaled to the unit ball;
-* a 16-nearest-neighbour graph is built (unique undirected edges plus a
-  bidirectional ``edge_index``);
 * face-derived vertex normals are retained for invariant geometric encoders;
-* a 16-channel heat-kernel signature (HKS) on the sampled graph (intrinsic: unchanged by
-  rotations and by near-isometric pose changes).
+* ``--topology knn`` (the first SHREC2011/TOSCA runs): a 16-nearest-neighbour graph in 3D (unique
+  undirected edges plus a bidirectional ``edge_index``) and a 16-channel heat-kernel signature (HKS)
+  of that graph, z-scored per mesh. Rotation-invariant, but NOT pose-invariant: when limbs touch,
+  3D neighbours jump across the gap, so features and patches change with the pose;
+* ``--topology surface``: everything is computed on the original mesh surface. HKS from the
+  cotangent Laplace-Beltrami operator of the full mesh (scaled to unit area, 128 eigenpairs,
+  16 fixed times, divided by the heat trace, log), read at the sampled vertices; edges = adjacency
+  of the geodesic Voronoi cells of the 1,024 samples on the full mesh (``edge_index_mesh``, which
+  the patch builder uses) and its 2-ring for message passing (``edge_index``, ~18 neighbours,
+  close to kNN-16). Pose changes that keep the surface's distances leave all of it unchanged.
 
 All graphs go to ``<output>/all/``; ``train_set`` and ``test_set`` are symlinks to it, so any
 split (the committed files in ``data_labels/shrec11`` and ``data_labels/tosca``, written by
@@ -40,7 +46,7 @@ from pathlib import Path
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse import coo_matrix, diags
-from scipy.sparse.csgraph import shortest_path
+from scipy.sparse.csgraph import dijkstra, shortest_path
 from scipy.sparse.linalg import eigsh
 from scipy.spatial import cKDTree
 
@@ -296,7 +302,88 @@ def graph_hks(pos: np.ndarray, edge_mesh: np.ndarray, n_times: int = 16) -> np.n
     return hks.astype(np.float32)
 
 
-def graph_for_off(path: Path, sample_seed: int, patch_seed: int):
+# --- surface topology: intrinsic HKS and graph from the full mesh ---------------------------------
+
+HKS_EIGS = 128
+# fixed times on unit-area meshes (comparable across meshes): Weyl's law gives
+# lambda_k ~ 4*pi*k / area, so t_min = 4 ln10 / lambda_128 ~ 0.006; t = 1 is beyond the slowest mode
+HKS_TIMES = np.logspace(np.log10(4.0 * math.log(10.0) / (4.0 * math.pi * HKS_EIGS)), 0.0, 16)
+
+
+def cotan_laplacian(verts: np.ndarray, faces: np.ndarray):
+    """Cotangent stiffness matrix L (positive semi-definite) and lumped (barycentric) mass."""
+    v = verts.astype(np.float64)
+    n = len(v)
+    i0, i1, i2 = faces[:, 0], faces[:, 1], faces[:, 2]
+    e0, e1, e2 = v[i2] - v[i1], v[i0] - v[i2], v[i1] - v[i0]        # e_k is opposite corner k
+    dbl_area = np.linalg.norm(np.cross(e2, -e1), axis=1)
+    ok = dbl_area > 1e-12 * max(float(dbl_area.max()), 1e-30)       # drop degenerate triangles
+    i0, i1, i2, e0, e1, e2, dbl_area = i0[ok], i1[ok], i2[ok], e0[ok], e1[ok], e2[ok], dbl_area[ok]
+
+    def cot(a, b):
+        return np.clip((a * b).sum(axis=1) / dbl_area, -1e3, 1e3)
+    c0, c1, c2 = cot(e2, -e1), cot(e0, -e2), cot(e1, -e0)          # cotangent at corners 0, 1, 2
+    rows = np.concatenate([i1, i2, i2, i0, i0, i1])
+    cols = np.concatenate([i2, i1, i0, i2, i1, i0])
+    w = 0.5 * np.concatenate([c0, c0, c1, c1, c2, c2])
+    W = coo_matrix((w, (rows, cols)), shape=(n, n)).tocsr()
+    L = diags(np.asarray(W.sum(axis=1)).ravel()) - W
+    mass = np.zeros(n)
+    for idx in (i0, i1, i2):
+        np.add.at(mass, idx, dbl_area / 6.0)
+    mass = np.maximum(mass, 1e-8 * mass.mean())                    # vertices outside every face
+    return L.tocsc(), mass
+
+
+def surface_hks(verts: np.ndarray, faces: np.ndarray, k: int = HKS_EIGS, times=HKS_TIMES):
+    """Scale-normalised log HKS at every vertex of the full mesh (unit area, fixed times).
+
+    hks(x, t) / heat_trace(t) averages to 1 over the surface, so the log is centred near 0 and
+    keeps absolute levels across meshes (no per-mesh standardisation)."""
+    v = verts.astype(np.float64)
+    tri = v[faces]
+    area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()
+    v = (v - v.mean(axis=0)) / math.sqrt(max(area, 1e-30))
+    L, mass = cotan_laplacian(v, faces)
+    M = diags(mass)
+    k = min(k, len(v) - 2)
+    evals, evecs = eigsh(L, k=k, M=M, sigma=-1e-2, which="LM", tol=1e-8)
+    order = np.argsort(evals)
+    evals, evecs = np.maximum(evals[order], 0.0), evecs[:, order]   # M-orthonormal eigenvectors
+    decay = np.exp(-evals[:, None] * np.asarray(times)[None, :])     # [k, T]
+    hks = (evecs ** 2) @ decay / decay.sum(axis=0, keepdims=True)
+    return np.log(np.maximum(hks, 1e-12)).astype(np.float32), evals
+
+
+def surface_graph(verts: np.ndarray, faces: np.ndarray, samples: np.ndarray):
+    """Geodesic Voronoi cells of the samples on the full mesh; samples are adjacent iff a mesh edge
+    joins their cells. Returns (edge_mesh [2,E] unique pairs, edge_index [2,*] bidirectional 2-ring,
+    fraction of vertices reached)."""
+    n, m = len(verts), len(samples)
+    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    e = np.unique(np.sort(e, axis=1), axis=0)
+    e = e[e[:, 0] != e[:, 1]]
+    w = np.linalg.norm(verts[e[:, 0]].astype(np.float64) - verts[e[:, 1]], axis=1)
+    w = np.where(w > 0, w, 1e-12)
+    G = csr_matrix((w, (e[:, 0], e[:, 1])), shape=(n, n))
+    _, _, src = dijkstra(G, directed=False, indices=samples, min_only=True, return_predecessors=True)
+    cell = np.full(n, -1, dtype=np.int64)
+    pos_of = np.full(n, -1, dtype=np.int64)
+    pos_of[samples] = np.arange(m)
+    reached = src >= 0
+    cell[reached] = pos_of[src[reached]]
+    a, b = cell[e[:, 0]], cell[e[:, 1]]
+    ok = (a >= 0) & (b >= 0) & (a != b)
+    pairs = np.unique(np.sort(np.stack([a[ok], b[ok]], axis=1), axis=1), axis=0)
+    A = csr_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(m, m))
+    A = ((A + A.T) > 0).astype(np.float64)
+    A2 = ((A + A @ A) > 0).tocoo()
+    keep = A2.row != A2.col
+    edge_index = np.stack([A2.row[keep], A2.col[keep]]).astype(np.int64)
+    return pairs.T.astype(np.int64).copy(), edge_index, float(reached.mean())
+
+
+def graph_for_off(path: Path, sample_seed: int, patch_seed: int, topology: str = "knn"):
     verts, faces = read_off(path)
     if len(verts) < 4:
         raise ValueError(f"Too few vertices in {path}")
@@ -313,9 +400,20 @@ def graph_for_off(path: Path, sample_seed: int, patch_seed: int):
         raw = np.concatenate([raw, raw[pad]], axis=0)
         normals = np.concatenate([normals, normals[pad]], axis=0)
         pos, center, scale = normalize(raw)
-    edge_mesh, edge_index = knn_edges(pos, 16)
+    extra = {}
+    if topology == "surface":
+        if len(verts) <= 1024:
+            raise ValueError(f"{path}: {len(verts)} vertices; --topology surface needs more than 1,024")
+        hks_full, evals = surface_hks(verts, faces)
+        hks = hks_full[idx].copy()
+        edge_mesh, edge_index, reached = surface_graph(verts, faces, idx)
+        extra = {"topology": "surface_voronoi", "hks": f"cotan LB, unit area, {len(evals)} eigenpairs, "
+                 "16 fixed times, / heat trace, log", "reached_fraction": reached,
+                 "lambda_1": float(evals[1]), "lambda_max": float(evals[-1])}
+    else:
+        edge_mesh, edge_index = knn_edges(pos, 16)
+        hks = graph_hks(pos, edge_mesh, n_times=16)
     patch_ids, patch_edge_index, n_patch = patch_assignment(pos, edge_mesh, 64, patch_seed)
-    hks = graph_hks(pos, edge_mesh, n_times=16)
     meta = {
         "source_file": str(path),
         "feature_order_x": ["x_ssl", "y_ssl", "z_ssl"],
@@ -326,6 +424,7 @@ def graph_for_off(path: Path, sample_seed: int, patch_seed: int):
         "num_edges_bidir": int(edge_index.shape[1]),
         "topology": "knn",
         "knn_k": 16,
+        **extra,
         "xyz_ssl_norm": {
             "type": "centered_unit_sphere",
             "center": [float(x) for x in center],
@@ -375,11 +474,11 @@ def write_labels(path, ids, class_of, class_name):
 
 def _process_one(task):
     """Worker for one mesh; kept at module scope for multiprocessing."""
-    path, out_dir, gid, sample_seed = task
+    path, out_dir, gid, sample_seed, topology = task
     out = Path(out_dir) / f"{gid}.pt"
     if out.exists():
         return gid
-    graph, _ = graph_for_off(Path(path), sample_seed=sample_seed, patch_seed=42)
+    graph, _ = graph_for_off(Path(path), sample_seed=sample_seed, patch_seed=42, topology=topology)
     tmp = out.with_suffix(".part")
     save_torch_dict(tmp, graph)
     tmp.rename(out)
@@ -387,7 +486,7 @@ def _process_one(task):
 
 
 def prepare(input_dir: Path, output_dir: Path, dataset_name: str, class_parser,
-            seed=42, workers=1):
+            seed=42, workers=1, topology="knn"):
     files = sorted(input_dir.glob("*.off"))
     if not files:
         raise RuntimeError(f"No OFF files found in {input_dir}")
@@ -403,7 +502,7 @@ def prepare(input_dir: Path, output_dir: Path, dataset_name: str, class_parser,
         if not link.exists():
             link.symlink_to("all", target_is_directory=True)
     # the FPS start of each mesh depends only on its position in the sorted file list
-    tasks = [(str(f), str(all_dir), f.stem, seed + i) for i, f in enumerate(files)]
+    tasks = [(str(f), str(all_dir), f.stem, seed + i, topology) for i, f in enumerate(files)]
     workers = max(1, int(workers))
     print(f"Processing {len(tasks)} meshes with {workers} worker(s)...", flush=True)
     if workers == 1:
@@ -423,10 +522,16 @@ def prepare(input_dir: Path, output_dir: Path, dataset_name: str, class_parser,
         "dataset": dataset_name,
         "num_files": len(files),
         "num_classes": len(class_name),
-        "nodes": 1024, "knn_k": 16,
+        "nodes": 1024,
+        "topology": topology,
+        "edges": ("kNN-16 in 3D" if topology == "knn" else
+                  "geodesic Voronoi cell adjacency on the full mesh (edge_index_mesh) + its 2-ring (edge_index)"),
         "sampling": "farthest-point sampling over OFF vertices (start = rng(seed + file index))",
         "normalization": "centered and scaled to unit sphere",
         "features": ["xyz", "vertex_normals", "hks_16"],
+        "hks": ("Laplacian of the kNN graph, per-mesh z-score" if topology == "knn" else
+                "cotan Laplace-Beltrami of the full mesh, unit area, 128 eigenpairs, fixed times "
+                f"{HKS_TIMES[0]:.4g}..{HKS_TIMES[-1]:.4g}, divided by the heat trace, log"),
         "layout": "all/ with train_set and test_set symlinks; splits in data_labels/",
     }
     (output_dir / "prepare_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -500,6 +605,9 @@ def main():
         help="Official SHREC11 class file (test.cla from For_evaluation.zip, or DiffusionNet's "
              "categories.txt); required for shrec11.",
     )
+    ap.add_argument("--topology", choices=["knn", "surface"], default="knn",
+                    help="knn: 3D kNN-16 graph and its HKS (first runs); surface: HKS and edges from "
+                         "the original mesh surface (pose-invariant)")
     args = ap.parse_args()
     if args.dataset == "tosca":
         parser = tosca_class
@@ -508,7 +616,7 @@ def main():
             ap.error("--categories is required for shrec11")
         category_map = load_shrec11_categories(args.categories)
         parser = lambda path: shrec11_class(path, category_map)
-    prepare(args.input, args.output, args.dataset, parser, args.seed, args.workers)
+    prepare(args.input, args.output, args.dataset, parser, args.seed, args.workers, args.topology)
 
 
 if __name__ == "__main__":
