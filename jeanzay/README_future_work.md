@@ -305,3 +305,14 @@ python jeanzay/fw_grid.py --mode agg --study tosca_surf --seeds 1 2 3 4
 ```
 
 Studies `shrec11_surf` / `tosca_surf`: arms `xyz`, `hks_xyz`, `inv_hks`, `inv_hks_flat5` on the surface build (`xyz_so3` dropped: chance on both datasets). Tested locally: the build job end to end with `TOPOLOGY=surface` (all checks pass), and a 1-epoch `toss_inv_hks` run.
+
+**Surface-build results (Jean-Zay, accuracy, mean ± std; untrained baseline 0.996 / 1.000).**
+
+| Arm | SHREC2011 (3 draws) | TOSCA (4 folds) | mAP SHREC2011 / TOSCA | Rotated |
+| --- | --- | --- | --- | --- |
+| `inv_hks` | 0.987 ± 0.010 | **0.913 ± 0.040** | **0.999** / **0.973** | identical |
+| `inv_hks_flat5` | **0.988 ± 0.006** | 0.897 ± 0.046 | 0.996 / 0.910 | identical |
+| `hks_xyz` | 0.986 ± 0.007 | 0.758 ± 0.089 | 0.998 / 0.859 | 0.950 / 0.640 |
+| `xyz` | 0.397 ± 0.265 | 0.358 ± 0.110 | 0.441 / 0.491 | 0.101 / 0.181 |
+
+Surface features lift `inv_hks` from 0.839 to 0.987 (SHREC2011) and from 0.559 to 0.913 (TOSCA). The network stays below the untrained baseline, which also trains on 10 meshes per class instead of 8 (+ 2 for validation). Patches tie on accuracy and give a higher mAP on both datasets.
