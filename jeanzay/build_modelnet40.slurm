@@ -58,10 +58,7 @@ PY
 if [ "${ONLY_FETCH:-0}" = "1" ]; then echo "ONLY_FETCH=1: archive ready in $ZIP"; exit 0; fi
 
 echo "== 2/4 split: regenerate from the archive, must equal the committed one"
-python -u tools/offmesh/modelnet40_split.py --zip "$ZIP"
-git diff --quiet -- data_labels/modelnet40 \
-  && echo "  VERIFIED: split files identical to the committed ones" \
-  || { echo "!! split files differ from the committed ones (git diff data_labels/modelnet40)"; exit 1; }
+python -u tools/offmesh/modelnet40_split.py --zip "$ZIP" --check   # in Python: GPU nodes may lack git
 
 echo "== 3/4 graphs and k=64 patches"
 python -u prepare_off_hierarchy.py --dataset modelnet40 --input "$ZIP" --output "$OUT" --workers "$NW"
